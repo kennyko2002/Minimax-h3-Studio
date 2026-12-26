@@ -25,6 +25,8 @@ BASE_DIR = Path(os.environ.get("COMFYUI_BASE_DIR", str(STUDIO_DIR.parent)))
 INPUT_DIR = Path(os.environ.get("COMFYUI_INPUT_DIR", str(BASE_DIR / "input")))
 OUTPUT_DIR = Path(os.environ.get("COMFYUI_OUTPUT_DIR", str(BASE_DIR / "output")))
 LORAS_DIR = Path(os.environ.get("COMFYUI_LORAS_DIR", str(BASE_DIR / "models" / "loras")))
+DIFFUSION_MODELS_DIR = Path(os.environ.get("COMFYUI_DIFFUSION_MODELS_DIR", str(BASE_DIR / "models" / "diffusion_models")))
+NSFW_UNET_NAME = os.environ.get("H3_NSFW_MODEL", "10Eros_Max_raw_v1.0_ref2va_int8.safetensors")
 BRIDGE_DIR = Path(os.environ.get("H3_SCRIPTS_DIR", str(STUDIO_DIR / "scripts")))
 PROJECTS_DIR = STUDIO_DIR / "projects"
 WORK_DIR = OUTPUT_DIR / "h3_studio_work"
@@ -162,9 +164,16 @@ def load_or_sync_project(md_path: str) -> dict:
     for sc in md_scenes:
         old = saved_by_idx.get(sc["idx"])
         if old:
-            for k in ("seed", "node_mode", "input_mode", "custom_image", "ref_images", "use_hmpussy", "use_hmpenis"):
-                if k in old and old[k] is not None and (old[k] != "" or k in ("use_hmpussy", "use_hmpenis")):
+            for k in ("seed", "node_mode", "input_mode", "custom_image", "ref_images", "use_hmpussy", "use_hmpenis", "hmpussy_strength", "vagassist_strength", "hmpenis_strength", "carry_motion", "carry_frames", "nsfw_model", "steps_mode"):
+                if k in old and old[k] is not None and (old[k] != "" or k in ("use_hmpussy", "use_hmpenis", "carry_motion")):
                     sc[k] = old[k]
+        sc.setdefault("carry_motion", False)
+        sc.setdefault("carry_frames", 22)
+        sc["hmpussy_strength"] = normalize_lora_strength(sc.get("hmpussy_strength"), 0.35)
+        sc["vagassist_strength"] = normalize_lora_strength(sc.get("vagassist_strength"), 0.3)
+        sc["hmpenis_strength"] = normalize_lora_strength(sc.get("hmpenis_strength"), 0.35)
+        sc["nsfw_model"] = normalize_nsfw_mode(sc.get("nsfw_model"))
+        sc["steps_mode"] = normalize_steps_mode(sc.get("steps_mode"))
         merged.append(sc)
 
     proj = {
@@ -442,55 +451,195 @@ def get_hmpenis_lora() -> str | None:
     return None
 
 
+NSFW_PROMPT_RE = re.compile(
+    r"(?:\b(?:nsfw|nude|naked|nudity|topless|explicit|sexual|intercourse|penetration|"
+    r"penetrat(?:e|es|ed|ing)|penis|vagina|vulva|pussy|cock|dick|breasts?|nipples?|"
+    r"boobs?|areolas?|erect(?:ion)?|ejaculat(?:e|es|ing|ion)|orgasm|masturbat(?:e|es|ing|ion)|"
+    r"blowjob|oral\s+sex|cunnilingus|handjob|doggy\s*style|missionary|climax|"
+    r"hmpussy|hmpenis|vagassist|genitals?|fondl(?:e|es|ing)|have\s+sex|making\s+love)\b|"
+    r"(?:全裸|赤裸|裸體|露點|乳房|乳頭|乳暈|陰莖|陰道|下體|私處|做愛|性交|口交|自慰|高潮|抽插|插入|射精|情慾|色情|愛撫))",
+    re.IGNORECASE,
+)
+
+
+def has_nsfw_model() -> bool:
+    return (DIFFUSION_MODELS_DIR / NSFW_UNET_NAME).exists()
+
+
+def normalize_nsfw_mode(val) -> str:
+    v = str(val or "auto").strip().lower()
+    return v if v in ("auto", "force", "off") else "auto"
+
+
+def normalize_steps_mode(val) -> str:
+    v = str(val or "global").strip().lower()
+    return v if v in ("global", "pika6", "full20") else "global"
+
+
+def normalize_lora_strength(val, default: float) -> float:
+    try:
+        v = float(val)
+    except (TypeError, ValueError):
+        return default
+    return round(max(0.0, min(1.5, v)), 2)
+
+
+def detect_nsfw_scene(scene: dict) -> tuple[bool, str]:
+    if scene.get("use_hmpussy") or scene.get("use_hmpenis"):
+        return True, "已勾選成人 LoRA"
+    hay = f"{scene.get('prompt', '')}\n{scene.get('zh_translation', '')}"
+    m = NSFW_PROMPT_RE.search(hay)
+    if m:
+        return True, f"關鍵字: {m.group(0)}"
+    return False, ""
+
+
+def resolve_use_nsfw(scene: dict, force_nsfw_global: bool = False) -> tuple[bool, bool, str]:
+    auto_detected, auto_reason = detect_nsfw_scene(scene)
+    if not has_nsfw_model():
+        return False, auto_detected, "模型檔尚未安裝"
+    if force_nsfw_global:
+        return True, auto_detected, "全域強制"
+    mode = normalize_nsfw_mode(scene.get("nsfw_model"))
+    if mode == "force":
+        return True, auto_detected, "單幕強制"
+    if mode == "off":
+        return False, auto_detected, "單幕停用"
+    return auto_detected, auto_detected, (auto_reason or "一般內容")
+
+
+FPS = 24
+BASE_FRAMES = 243
+VALID_CARRY_FRAMES = (5, 22, 39, 56)
+
+
+def snap_up_grid(frames: int) -> int:
+    """Align frame count up to MiniMax H3 17k + 5 grid."""
+    if frames <= 5:
+        return 5
+    k = (frames - 5 + 16) // 17
+    return 17 * k + 5
+
+
+def normalize_carry_frames(val) -> int:
+    try:
+        n = int(val)
+    except (TypeError, ValueError):
+        return 22
+    if n in VALID_CARRY_FRAMES:
+        return n
+    return min(VALID_CARRY_FRAMES, key=lambda x: abs(x - n))
+
+
+def prev_carry_clip_name(slug: str, idx: int, quality: str) -> str:
+    return f"{slug}_carry_s{idx:02d}_{quality}.mp4"
+
+
+def extract_carry_clip(prev_mp4: Path, out_name: str, carry_frames: int) -> str:
+    """Extract the exact last `carry_frames` frames + matching audio from prev_mp4 for MiniMaxH3AddGuide."""
+    dur = get_duration(prev_mp4)
+    want_sec = carry_frames / FPS
+    start = max(0.0, dur - want_sec)
+    dest = INPUT_DIR / out_name
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    subprocess.run(
+        [
+            "ffmpeg", "-y", "-ss", f"{start:.4f}", "-i", str(prev_mp4),
+            "-vf", f"fps={FPS}", "-frames:v", str(carry_frames),
+            "-c:v", "libx264", "-crf", "14", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-b:a", "192k", "-ar", "48000",
+            str(dest),
+        ],
+        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    return out_name
+
+
+def resolve_carry_clip(slug: str, scene: dict, quality: str) -> tuple[str | None, int]:
+    """Return (staged_carry_filename, carry_frames) when Motion+Audio Carry is enabled and prev clip exists."""
+    idx = scene["idx"]
+    if not scene.get("carry_motion") or idx <= 1:
+        return None, 0
+    vids = find_scene_videos(slug, idx - 1)
+    vname = vids.get(quality) or vids.get("high") or vids.get("low")
+    if not vname:
+        raise FileNotFoundError(f"第 {idx} 幕已開啟 Motion+Audio Carry，但第 {idx - 1} 幕尚未生成影片")
+    cframes = normalize_carry_frames(scene.get("carry_frames", 22))
+    out_name = prev_carry_clip_name(slug, idx, quality)
+    extract_carry_clip(OUTPUT_DIR / vname, out_name, cframes)
+    return out_name, cframes
+
+
 def build_comfy_workflow(
     slug: str,
     scene: dict,
     quality: str,
-    first_img: str,
+    first_img: str | None,
     aspect: str = "landscape",
     use_hmpussy: bool = False,
     use_hmpenis: bool = False,
+    use_nsfw: bool = False,
+    use_pika: bool = True,
+    carry_video: str | None = None,
+    carry_frames: int = 0,
 ) -> dict:
     width, height = resolve_dims(quality, aspect)
     prompt_text = scene["prompt"].strip()
     node_mode = scene.get("node_mode", "i2v")
-    if node_mode == "i2v" and not prompt_text.startswith("For the target video"):
+    is_ref = node_mode == "ref2v"
+
+    if carry_video and prompt_text.startswith("For the target video"):
+        # Strip I2V first-frame prefix when anchored by Motion+Audio Carry clip
+        prompt_text = re.sub(r"^For the target video[^\n]*\n+", "", prompt_text).strip()
+    elif node_mode == "i2v" and not carry_video and not prompt_text.startswith("For the target video"):
         prompt_text = (
             "For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced.\n\n"
             + prompt_text
         )
 
+    length = snap_up_grid(BASE_FRAMES + carry_frames) if (carry_video and carry_frames > 0) else BASE_FRAMES
+    use_nsfw_model = bool(use_nsfw and has_nsfw_model())
+    if use_nsfw_model:
+        unet_name = NSFW_UNET_NAME
+        lora_name = "pika_h3_flex_ref2va_v1_bf16.safetensors"
+    else:
+        unet_name = "minimax_h3_ref2va_pruned_int8_convrot.safetensors" if is_ref else "minimax_h3_fl2va_pruned_int8_convrot.safetensors"
+        lora_name = "pika_h3_flex_ref2va_v1_bf16.safetensors" if is_ref else "pika_h3_flex_fl2va_v1_bf16.safetensors"
     wf = {
-        "1": {"class_type": "UNETLoader", "inputs": {"unet_name": "minimax_h3_fl2va_pruned_int8_convrot.safetensors", "weight_dtype": "default"}},
-        "2": {"class_type": "LoraLoaderModelOnly", "inputs": {"model": ["1", 0], "lora_name": "pika_h3_flex_fl2va_v1_bf16.safetensors", "strength_model": 1.0}},
+        "1": {"class_type": "UNETLoader", "inputs": {"unet_name": unet_name, "weight_dtype": "default"}},
     }
-    model_ref = ["2", 0]
-    if use_hmpussy and has_hmpussy_loras():
-        wf["20"] = {"class_type": "LoraLoaderModelOnly", "inputs": {"model": model_ref, "lora_name": "hmpussy_v6_epoch30.safetensors", "strength_model": 0.35}}
-        wf["21"] = {"class_type": "LoraLoaderModelOnly", "inputs": {"model": ["20", 0], "lora_name": "vagassist_e40.safetensors", "strength_model": 1.0}}
-        model_ref = ["21", 0]
+    if use_pika:
+        wf["2"] = {"class_type": "LoraLoaderModelOnly", "inputs": {"model": ["1", 0], "lora_name": lora_name, "strength_model": 1.0}}
+        model_ref = ["2", 0]
+    else:
+        model_ref = ["1", 0]
     penis_lora = get_hmpenis_lora()
-    if use_hmpenis and penis_lora:
-        wf["22"] = {"class_type": "LoraLoaderModelOnly", "inputs": {"model": model_ref, "lora_name": penis_lora, "strength_model": 1.0}}
-        model_ref = ["22", 0]
+    hmpenis_strength = normalize_lora_strength(scene.get("hmpenis_strength"), 0.35)
+    hmpussy_strength = normalize_lora_strength(scene.get("hmpussy_strength"), 0.35)
+    vagassist_strength = normalize_lora_strength(scene.get("vagassist_strength"), 0.3)
+    if use_hmpenis and penis_lora and hmpenis_strength > 0:
+        wf["20"] = {"class_type": "LoraLoaderModelOnly", "inputs": {"model": model_ref, "lora_name": penis_lora, "strength_model": hmpenis_strength}}
+        model_ref = ["20", 0]
+    if use_hmpussy and has_hmpussy_loras():
+        if hmpussy_strength > 0:
+            wf["21"] = {"class_type": "LoraLoaderModelOnly", "inputs": {"model": model_ref, "lora_name": "hmpussy_v6_epoch30.safetensors", "strength_model": hmpussy_strength}}
+            model_ref = ["21", 0]
+        if vagassist_strength > 0:
+            wf["22"] = {"class_type": "LoraLoaderModelOnly", "inputs": {"model": model_ref, "lora_name": "vagassist_e40.safetensors", "strength_model": vagassist_strength}}
+            model_ref = ["22", 0]
 
     wf.update({
         "3": {"class_type": "BlockSparseAttention", "inputs": {"model": model_ref, "selection": "sol-attn", "selection.tau": 1.3, "start_percent": 0.2, "end_percent": 1.0, "dense_blocks": "", "min_tokens": 12288, "extra_tokens": 256, "sink_conditioning": "exact_kv_and_rows", "verbose": False}},
         "4": {"class_type": "CLIPLoader", "inputs": {"clip_name": "qwen3vl_32b_minimax_h3_int8_convrot.safetensors", "type": "minimax", "device": "default"}},
         "5": {"class_type": "VAELoader", "inputs": {"vae_name": "minimax_h3_video_vae_int8_convrot.safetensors"}},
         "6": {"class_type": "VAELoader", "inputs": {"vae_name": "minimax_h3_audio_vae_fp32.safetensors"}},
-        "8": {"class_type": "BasicGuider", "inputs": {"model": ["3", 0], "conditioning": ["7", 0]}},
-        "9": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": "lcm"}},
-        "10": {"class_type": "ManualSigmas", "inputs": {"sigmas": "1.0, 0.972973, 0.923077, 0.8, 0.571429, 0.333333, 0.0"}},
-        "11": {"class_type": "RandomNoise", "inputs": {"noise_seed": int(scene["seed"])}},
-        "12": {"class_type": "SamplerCustomAdvanced", "inputs": {"noise": ["11", 0], "guider": ["8", 0], "sampler": ["9", 0], "sigmas": ["10", 0], "latent_image": ["7", 1]}},
     })
 
-    if node_mode == "ref2v":
-        ref_list = [first_img] + [r for r in scene.get("ref_images", []) if r and r != first_img]
+    if is_ref:
+        ref_list = ([first_img] if first_img else []) + [r for r in scene.get("ref_images", []) if r and r != first_img]
         ref_inputs = {
             "clip": ["4", 0], "vae": ["5", 0], "audio_vae": ["6", 0],
-            "prompt": prompt_text, "width": width, "height": height, "length": 243, "ref_image_size": "match",
+            "prompt": prompt_text, "width": width, "height": height, "length": length, "ref_image_size": "match",
         }
         for i, rimg in enumerate(ref_list[:4], start=1):
             nid = str(30 + i)
@@ -498,17 +647,61 @@ def build_comfy_workflow(
             ref_inputs[f"ref_images.ref_image_{i}"] = [nid, 0]
         wf["7"] = {"class_type": "MiniMaxH3ReferenceToVideo", "inputs": ref_inputs}
     else:
-        wf["31"] = {"class_type": "LoadImage", "inputs": {"image": first_img}}
+        i2v_inputs = {
+            "clip": ["4", 0], "vae": ["5", 0],
+            "prompt": prompt_text, "width": width, "height": height, "length": length,
+        }
+        if first_img and not carry_video:
+            wf["31"] = {"class_type": "LoadImage", "inputs": {"image": first_img}}
+            i2v_inputs["first_frame"] = ["31", 0]
         wf["7"] = {
             "class_type": "MiniMaxH3ImageToVideo",
-            "inputs": {
-                "clip": ["4", 0], "vae": ["5", 0], "first_frame": ["31", 0],
-                "prompt": prompt_text, "width": width, "height": height, "length": 243,
-            },
+            "inputs": i2v_inputs,
         }
 
+    cond_ref = ["7", 0]
+    latent_ref = ["7", 1]
+    if carry_video:
+        wf["50"] = {
+            "class_type": "VHS_LoadVideo",
+            "inputs": {
+                "video": carry_video,
+                "force_rate": FPS,
+                "custom_width": width,
+                "custom_height": height,
+                "frame_load_cap": 0,
+                "skip_first_frames": 0,
+                "select_every_nth": 1,
+            },
+        }
+        wf["51"] = {
+            "class_type": "MiniMaxH3AddGuide",
+            "inputs": {
+                "positive": cond_ref,
+                "vae": ["5", 0],
+                "audio_vae": ["6", 0],
+                "latent": latent_ref,
+                "image": ["50", 0],
+                "audio": ["50", 2],
+                "frame_idx": 0,
+            },
+        }
+        cond_ref = ["51", 0]
+
+    wf.update({
+        "8": {"class_type": "BasicGuider", "inputs": {"model": ["3", 0], "conditioning": cond_ref}},
+        "9": {"class_type": "KSamplerSelect", "inputs": {"sampler_name": "lcm" if use_pika else "res_multistep"}},
+        "10": (
+            {"class_type": "ManualSigmas", "inputs": {"sigmas": "1.0, 0.972973, 0.923077, 0.8, 0.571429, 0.333333, 0.0"}}
+            if use_pika
+            else {"class_type": "BasicScheduler", "inputs": {"model": ["3", 0], "scheduler": "simple", "steps": 20, "denoise": 1.0}}
+        ),
+        "11": {"class_type": "RandomNoise", "inputs": {"noise_seed": int(scene["seed"])}},
+        "12": {"class_type": "SamplerCustomAdvanced", "inputs": {"noise": ["11", 0], "guider": ["8", 0], "sampler": ["9", 0], "sigmas": ["10", 0], "latent_image": latent_ref}},
+    })
+
     final_latent = "12"
-    if quality == "high":
+    if quality == "high" and use_pika:
         wf["24"] = {"class_type": "ManualSigmas", "inputs": {"sigmas": "0.25, 0.125, 0.0"}}
         wf["25"] = {"class_type": "SamplerCustomAdvanced", "inputs": {"noise": ["11", 0], "guider": ["8", 0], "sampler": ["9", 0], "sigmas": ["24", 0], "latent_image": ["12", 0]}}
         final_latent = "25"
@@ -601,19 +794,55 @@ def worker_loop() -> None:
             scene = next(s for s in proj["scenes"] if s["idx"] == scene_idx)
             use_hmpussy = bool(scene.get("use_hmpussy", False))
             use_hmpenis = bool(scene.get("use_hmpenis", False))
+            force_nsfw_global = bool(task.get("force_nsfw", False))
+            use_pika_global = bool(task.get("use_pika", True))
+            sc_steps = normalize_steps_mode(scene.get("steps_mode"))
+            if sc_steps == "pika6":
+                use_pika = True
+            elif sc_steps == "full20":
+                use_pika = False
+            else:
+                use_pika = use_pika_global
+            use_nsfw, nsfw_auto, nsfw_reason = resolve_use_nsfw(scene, force_nsfw_global=force_nsfw_global)
 
-            first_img = resolve_input_image(slug, scene, quality)
-            tags = []
-            if use_hmpussy and has_hmpussy_loras():
-                tags.append("HMPussy")
-            if use_hmpenis and get_hmpenis_lora():
-                tags.append("HMPenis")
-            lora_tag = f" + {'+'.join(tags)}" if tags else ""
-            log_msg(f"第 {scene_idx} 幕 ({quality}/{aspect}{lora_tag}) 使用輸入圖: {first_img}")
+            carry_video, carry_frames = resolve_carry_clip(slug, scene, quality)
+            node_mode = scene.get("node_mode", "i2v")
+            if carry_video and node_mode == "i2v":
+                first_img = None
+            elif node_mode == "ref2v" and carry_video:
+                cimg = scene.get("custom_image", "").strip()
+                first_img = cimg if (cimg and (INPUT_DIR / cimg).exists()) else None
+            else:
+                first_img = resolve_input_image(slug, scene, quality)
+
             wf = build_comfy_workflow(
                 slug, scene, quality, first_img, aspect=aspect,
-                use_hmpussy=use_hmpussy, use_hmpenis=use_hmpenis,
+                use_hmpussy=use_hmpussy, use_hmpenis=use_hmpenis, use_nsfw=use_nsfw, use_pika=use_pika,
+                carry_video=carry_video, carry_frames=carry_frames,
             )
+            tags = [node_mode.upper()]
+            pika_tag = "Pika6" if use_pika else "20步無Pika"
+            if use_nsfw:
+                tags.append(f"10Eros-Max+{pika_tag}:{nsfw_reason}")
+            else:
+                tags.append(pika_tag)
+                if nsfw_auto and not has_nsfw_model():
+                    tags.append("NSFW待下載")
+            if carry_video:
+                tags.append(f"Carry {carry_frames}f")
+            if use_hmpussy and has_hmpussy_loras():
+                tags.append(f"HMPussy:{normalize_lora_strength(scene.get('hmpussy_strength'), 0.35)}/{normalize_lora_strength(scene.get('vagassist_strength'), 0.3)}")
+            if use_hmpenis and get_hmpenis_lora():
+                tags.append(f"HMPenis:{normalize_lora_strength(scene.get('hmpenis_strength'), 0.35)}")
+            mode_tag = f" [{'+'.join(tags)}]"
+            wf_len = wf.get("7", {}).get("inputs", {}).get("length", BASE_FRAMES)
+            if node_mode == "ref2v":
+                refs_used = ([first_img] if first_img else []) + [r for r in scene.get("ref_images", []) if r and r != first_img]
+                refs_used = refs_used[:4]
+                src_desc = f"len={wf_len} | refs={refs_used}" + (f" | carry={carry_video}" if carry_video else " | carry=OFF")
+            else:
+                src_desc = f"len={wf_len} | " + (f"carry={carry_video}" if (carry_video and not first_img) else f"first_frame={first_img}" + (f" | carry={carry_video}" if carry_video else ""))
+            log_msg(f"第 {scene_idx} 幕 ({quality}/{aspect}{mode_tag}) {src_desc}")
             out_video, raw_png = submit_comfy_and_wait(f"第{scene_idx}幕-{quality}", wf)
 
             last_png = prev_last_frame_name(slug, scene_idx, quality)
@@ -722,6 +951,8 @@ def index():
         default_tailscale_target=DEFAULT_TAILSCALE_TARGET,
         has_hmpussy=has_hmpussy_loras(),
         has_hmpenis=bool(get_hmpenis_lora()),
+        has_nsfw_model=has_nsfw_model(),
+        nsfw_model_name=NSFW_UNET_NAME,
     )
 
 
@@ -773,9 +1004,20 @@ def api_save_project():
     for sc in proj["scenes"]:
         inc = incoming_by_idx.get(sc["idx"])
         if inc:
-            for k in ("prompt", "seed", "node_mode", "input_mode", "custom_image", "ref_images", "use_hmpussy", "use_hmpenis"):
+            for k in ("prompt", "seed", "node_mode", "input_mode", "custom_image", "ref_images", "use_hmpussy", "use_hmpenis", "hmpussy_strength", "vagassist_strength", "hmpenis_strength", "carry_motion", "carry_frames", "nsfw_model", "steps_mode"):
                 if k in inc:
-                    sc[k] = inc[k]
+                    if k == "nsfw_model":
+                        sc[k] = normalize_nsfw_mode(inc[k])
+                    elif k == "steps_mode":
+                        sc[k] = normalize_steps_mode(inc[k])
+                    elif k == "hmpussy_strength":
+                        sc[k] = normalize_lora_strength(inc[k], 0.35)
+                    elif k == "vagassist_strength":
+                        sc[k] = normalize_lora_strength(inc[k], 0.3)
+                    elif k == "hmpenis_strength":
+                        sc[k] = normalize_lora_strength(inc[k], 0.35)
+                    else:
+                        sc[k] = inc[k]
     if "bgm_path" in data:
         proj["bgm_path"] = data["bgm_path"]
     save_project(proj)
@@ -822,6 +1064,13 @@ def api_insert_scene():
         "ref_images": [],
         "use_hmpussy": bool(prev_scene.get("use_hmpussy", False)) if prev_scene else False,
         "use_hmpenis": bool(prev_scene.get("use_hmpenis", False)) if prev_scene else False,
+        "hmpussy_strength": normalize_lora_strength(prev_scene.get("hmpussy_strength"), 0.35) if prev_scene else 0.35,
+        "vagassist_strength": normalize_lora_strength(prev_scene.get("vagassist_strength"), 0.3) if prev_scene else 0.3,
+        "hmpenis_strength": normalize_lora_strength(prev_scene.get("hmpenis_strength"), 0.35) if prev_scene else 0.35,
+        "nsfw_model": normalize_nsfw_mode(prev_scene.get("nsfw_model")) if prev_scene else "auto",
+        "steps_mode": normalize_steps_mode(prev_scene.get("steps_mode")) if prev_scene else "global",
+        "carry_motion": False,
+        "carry_frames": 22,
     }
     shifted_scenes.append(new_scene_meta)
     shifted_scenes.sort(key=lambda s: s["idx"])
@@ -993,21 +1242,37 @@ def api_run_scenes():
     to_idx = int(data.get("to_idx", from_idx))
     quality = data.get("quality", "low")
     aspect = data.get("aspect", "landscape")
+    force_nsfw = bool(data.get("force_nsfw", False))
+    use_pika = bool(data.get("use_pika", True))
     if quality not in ("low", "high"):
         return jsonify({"error": "quality 必須為 low 或 high"}), 400
     if aspect not in ("landscape", "portrait"):
         return jsonify({"error": "aspect 必須為 landscape 或 portrait"}), 400
 
     proj = load_or_sync_project(md_path)
+    allow_ref_prev_last = bool(data.get("allow_ref_prev_last", False))
+    target_scenes = [sc for sc in proj["scenes"] if from_idx <= sc["idx"] <= to_idx]
+    if not allow_ref_prev_last:
+        bad = [
+            f"第 {sc['idx']} 幕"
+            for sc in target_scenes
+            if sc.get("node_mode") == "ref2v"
+            and sc["idx"] > 1
+            and sc.get("input_mode") == "prev_last"
+            and not sc.get("carry_motion")
+        ]
+        if bad:
+            return jsonify({
+                "error": f"{', '.join(bad)} 目前設定為 Ref2V + prev_last 且未開啟 Motion+Audio Carry（容易誤塞尾幀並劣化畫質）。請先改為 input_mode='custom' 並開啟 carry_motion=true，或明確傳入 allow_ref_prev_last=true。"
+            }), 400
     CANCEL_EVENT.clear()
     queued_labels = []
-    for sc in proj["scenes"]:
-        if from_idx <= sc["idx"] <= to_idx:
-            label = f"第{sc['idx']}幕 ({quality}/{aspect})"
-            with STATE_LOCK:
-                RUNTIME_STATUS["queued"].append(label)
-            JOB_QUEUE.put({"md_path": md_path, "idx": sc["idx"], "quality": quality, "aspect": aspect, "label": label})
-            queued_labels.append(label)
+    for sc in target_scenes:
+        label = f"第{sc['idx']}幕 ({quality}/{aspect}{' [NSFW強制]' if force_nsfw else ''}{'' if use_pika else ' [20步無Pika]'})"
+        with STATE_LOCK:
+            RUNTIME_STATUS["queued"].append(label)
+        JOB_QUEUE.put({"md_path": md_path, "idx": sc["idx"], "quality": quality, "aspect": aspect, "force_nsfw": force_nsfw, "use_pika": use_pika, "label": label})
+        queued_labels.append(label)
     return jsonify({"queued": queued_labels})
 
 
@@ -1068,24 +1333,49 @@ def api_merge():
         chosen = vids["high"] or vids["low"] if prefer == "high" else vids["low"] or vids["high"]
         if not chosen:
             return jsonify({"error": f"第 {sc['idx']} 幕尚未生成任何影片"}), 400
-        clips.append(OUTPUT_DIR / chosen)
+        trim_head = normalize_carry_frames(sc.get("carry_frames", 22)) if (sc.get("carry_motion") and sc["idx"] > 1) else 0
+        clips.append((OUTPUT_DIR / chosen, trim_head))
 
-    concat_txt = WORK_DIR / f"{slug}_concat.txt"
-    concat_txt.write_text("\n".join(f"file '{c}'" for c in clips) + "\n", encoding="utf-8")
     merged_name = f"{slug}_merged_{prefer}.mp4"
     merged_path = OUTPUT_DIR / merged_name
 
-    subprocess.run(
-        [
-            "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(concat_txt),
-            "-c:v", "libx264", "-crf", "18", "-preset", "fast",
-            "-c:a", "aac", "-b:a", "192k", "-ar", "32000", str(merged_path),
-        ],
-        check=True,
-    )
+    if any(t > 0 for _, t in clips):
+        # Trim carried overlap frames cleanly on each carried segment before concatenating
+        inputs = []
+        filter_parts = []
+        concat_refs = []
+        for i, (cp, trim_head) in enumerate(clips):
+            ss = trim_head / FPS if trim_head > 0 else 0.0
+            inputs += ["-ss", f"{ss:.4f}", "-i", str(cp)]
+            filter_parts.append(f"[{i}:v]setpts=PTS-STARTPTS[v{i}]")
+            filter_parts.append(f"[{i}:a]asetpts=PTS-STARTPTS[a{i}]")
+            concat_refs.append(f"[v{i}][a{i}]")
+        filter_complex = ";".join(filter_parts) + f";{''.join(concat_refs)}concat=n={len(clips)}:v=1:a=1[vout][aout]"
+        subprocess.run(
+            [
+                "ffmpeg", "-y", *inputs,
+                "-filter_complex", filter_complex,
+                "-map", "[vout]", "-map", "[aout]",
+                "-c:v", "libx264", "-crf", "18", "-preset", "fast",
+                "-c:a", "aac", "-b:a", "192k", "-ar", "32000", str(merged_path),
+            ],
+            check=True,
+        )
+    else:
+        concat_txt = WORK_DIR / f"{slug}_concat.txt"
+        concat_txt.write_text("\n".join(f"file '{c}'" for c, _ in clips) + "\n", encoding="utf-8")
+        subprocess.run(
+            [
+                "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(concat_txt),
+                "-c:v", "libx264", "-crf", "18", "-preset", "fast",
+                "-c:a", "aac", "-b:a", "192k", "-ar", "32000", str(merged_path),
+            ],
+            check=True,
+        )
     proj["merged_video"] = merged_name
     save_project(proj)
-    log_msg(f"已完成合併 ({len(clips)} 幕) -> {merged_name}")
+    trimmed_note = f"（已自動裁切 {sum(1 for _, t in clips if t > 0)} 幕 Carry 重疊幀）" if any(t > 0 for _, t in clips) else ""
+    log_msg(f"已完成合併 ({len(clips)} 幕){trimmed_note} -> {merged_name}")
     return jsonify({"merged_video": merged_name, "clip_count": len(clips)})
 
 
@@ -1110,9 +1400,15 @@ def api_asr():
         if not chosen:
             continue
         vp = OUTPUT_DIR / chosen
-        dur = get_duration(vp)
+        trim_head = normalize_carry_frames(sc.get("carry_frames", 22)) if (sc.get("carry_motion") and sc["idx"] > 1) else 0
+        ss = trim_head / FPS if trim_head > 0 else 0.0
+        dur = max(0.0, get_duration(vp) - ss)
         wav = WORK_DIR / f"{slug}_s{sc['idx']:02d}.wav"
-        subprocess.run(["ffmpeg", "-y", "-i", str(vp), "-vn", "-ac", "1", "-ar", "16000", str(wav)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        wav_cmd = ["ffmpeg", "-y"]
+        if ss > 0:
+            wav_cmd += ["-ss", f"{ss:.4f}"]
+        wav_cmd += ["-i", str(vp), "-vn", "-ac", "1", "-ar", "16000", str(wav)]
+        subprocess.run(wav_cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         with wave.open(str(wav), "rb") as wvf:
             audio_np = np.frombuffer(wvf.readframes(wvf.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
 

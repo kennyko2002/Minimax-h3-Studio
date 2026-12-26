@@ -7,7 +7,21 @@
 ## 主要功能
 
 - **Markdown 分鏡腳本匯入**：自動解析 `.md` 腳本（支援 `## 第 N 幕` 或 `## SN` 標題搭配 ```` ```text ```` / ```` ``` ```` 提示詞區塊），轉為可逐幕編輯的卡片。
-- **I2V 與 Ref2V 生成模式**：支援使用自訂首幀、自動無損提取上一幕尾幀（PNG），或搭配多張角色／場景參考圖（Ref2V）。
+- **I2V 與 Ref2V 生成模式**：
+  - `I2V`（`fl2va` 模型＋LoRA）：支援自訂首幀或自動無損提取上一幕尾幀（PNG）。
+  - `Ref2V`（自動切換 `ref2va` 模型＋LoRA）：支援於網頁上設定最多 **4 張**參考圖（上方主輸入圖為 `<Picture 1>`，下方可再選擇或上傳 `<Picture 2>` ～ `<Picture 4>`）。
+- **Motion + Audio Carry（無縫延續前幕動態＋音訊）**：第 2 幕起可勾選 `延續前幕動態+音訊 (Motion+Audio Carry)` 並選擇 `5 / 22（推薦）/ 39 / 56` 幀，透過 ComfyUI 原生 `VHS_LoadVideo` → `MiniMaxH3AddGuide` 錨定前一幕尾段畫面與音訊；合併與 Whisper 字幕辨識時會自動裁掉開頭重疊幀以保持音畫同步。
+  - **防漂移建議**：`REF2VA + Motion + Audio Carry` 仍建議保留**原始角色定妝照**作為參考圖，勿塞上一幕尾幀（`Ref2V + prev_last` 未開 `Carry` 會被後端防呆攔截並回 400）；只有無定妝照時才改用 `I2V + Carry`。
+- **NSFW 底模自動偵測與切換（`10Eros-Max`）**：
+  - 支援 `10Eros_Max_raw_v1.0_ref2va_int8.safetensors`（位於 `models/diffusion_models/`）。
+  - 自動偵測：勾選 `Pussy` / `Penis` LoRA，或 `prompt` / `zh_translation` 含中英文 NSFW 關鍵字時自動切換。
+  - 優先序：`頂部「強制 NSFW 底模」` ＞ `單幕底模選單（auto / force / off）` ＞ `自動偵測`。
+- **Pika 6 步加速開關與單幕步數**：
+  - 頂部 `Pika 6步加速`（預設勾選）：勾選時掛載 `pika_h3_flex_*` LoRA 跑 `lcm` 6 步（High 含 2 步 refine）；取消時移除 Pika LoRA，改跑原生 **20 步 `res_multistep` + `BasicScheduler(simple)`**。
+  - 單幕 `steps_mode` 下拉選單可選 `跟隨全域 (global)`、`6步 (pika6)` 或 `20步 (full20)`。
+- **成人 LoRA 強度調整（每幕獨立）**：
+  - `Pussy`：`hmpussy_v6`（預設 `0.35`）＋ `vagassist`（預設 `0.30`）；`Penis`：`PenisV2`（預設 **`0.35`**）。
+  - 範圍 `0～1.5`，設為 `0` 會自動跳過該 LoRA 節點。搭配 `10Eros-Max` 建議先不勾選測試原生效果，需要再補 `0.3～0.5` 低強度。
 - **橫式（16:9）與直式（9:16）比例**：
   - Low 預覽模式（`672×384` / `384×672`）
   - High 768p 模式（`1344×768` / `768×1344`，含同解析度潛空間精修）
@@ -21,7 +35,8 @@
 ## 環境需求
 
 1. **ComfyUI** 已在本機啟動（預設 `http://127.0.0.1:8188`），並已安裝 MiniMax-H3 相關模型與節點：
-   - `MiniMax-H3`（`diffusion_models`、`text_encoders`、`vae`）
+   - `MiniMax-H3`（`diffusion_models`：`fl2va` 與 `ref2va`、`loras`：`pika_h3_flex_fl2va` 與 `pika_h3_flex_ref2va`、`text_encoders`、`vae`）
+   - `MiniMaxH3AddGuide` 與 `VHS_LoadVideo`（ComfyUI-VideoHelperSuite，若需使用 Motion + Audio Carry）
    - `BlockSparseAttention`
    - `ImageUpscaleWithModel` 與 `RealESRGAN_x2plus.pth`（若需使用尾幀單幀修復）
 2. **系統工具**：
@@ -57,6 +72,8 @@
 | `COMFYUI_BASE_DIR` | `h3_studio` 的上一層目錄 | 包含 `input/` 與 `output/` 的 ComfyUI 根目錄 |
 | `COMFYUI_INPUT_DIR` | `$COMFYUI_BASE_DIR/input` | 自訂 ComfyUI `input` 目錄 |
 | `COMFYUI_OUTPUT_DIR` | `$COMFYUI_BASE_DIR/output` | 自訂 ComfyUI `output` 目錄 |
+| `COMFYUI_DIFFUSION_MODELS_DIR` | `$COMFYUI_BASE_DIR/models/diffusion_models` | 擴散底模目錄（用於偵測 NSFW 底模） |
+| `H3_NSFW_MODEL` | `10Eros_Max_raw_v1.0_ref2va_int8.safetensors` | NSFW 模式使用的底模檔名 |
 | `H3_SCRIPTS_DIR` | `./scripts` | 存放 `.md` 分鏡腳本的目錄 |
 | `H3_TAILSCALE_TARGET` | *（空）* | 預設的 Tailscale 目標裝置名稱 |
 | `H3_STUDIO_HOST` | `127.0.0.1` | Flask 綁定主機 |

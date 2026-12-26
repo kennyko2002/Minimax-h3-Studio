@@ -298,6 +298,14 @@
           <option value="portrait">直式 9:16 (768×1344)</option>
         </select>
       </label>
+      <label style="font-size:12px; display:flex; align-items:center; gap:4px; cursor:pointer;" title="覆寫所有幕次，強制改用 {{ nsfw_model_name }}">
+        <input id="forceNsfwGlobal" type="checkbox" {% if not has_nsfw_model %}disabled{% endif %} />
+        強制 NSFW 底模
+      </label>
+      <label style="font-size:12px; display:flex; align-items:center; gap:4px; cursor:pointer;" title="勾選：掛載 Pika 6步加速 LoRA (lcm)；取消勾選：不掛 Pika LoRA，改跑 20步 res_multistep">
+        <input id="usePikaGlobal" type="checkbox" checked />
+        Pika 6步加速
+      </label>
       <button onclick="runAll()" class="success">全部執行</button>
       <button onclick="cancelAll()" class="danger">停止取消</button>
       <span id="statusPill" class="status-pill">待機中</span>
@@ -370,8 +378,10 @@
     window.H3_SCRIPTS_DIR = {{ scripts_dir | tojson }};
     window.H3_HAS_HMPUSSY = {{ has_hmpussy | tojson }};
     window.H3_HAS_HMPENIS = {{ has_hmpenis | tojson }};
+    window.H3_HAS_NSFW_MODEL = {{ has_nsfw_model | tojson }};
+    window.H3_NSFW_MODEL_NAME = {{ nsfw_model_name | tojson }};
   </script>
-  <script src="/static/studio.js?v=20261123d"></script>
+  <script src="/static/studio.js?v=20261226g"></script>
 </body>
 
 </html>
